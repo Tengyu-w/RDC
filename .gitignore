@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.ipynb_checkpoints/
+
+# Local/editor files
+.DS_Store
+Thumbs.db
+~$*
+
+# One-off tuning artifacts kept locally
+control_results_energy_retuned.png
+metrics_energy_retuned.json
