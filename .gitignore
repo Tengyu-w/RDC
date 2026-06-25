@@ -9,5 +9,20 @@ Thumbs.db
 ~$*
 
 # One-off tuning artifacts kept locally
+AGENTS.md
+8.png
+K24041876 .pdf
+K24041876_Revised_Submission.docx
+ablation_results.csv
+control_results_energy_aware_v10.png
 control_results_energy_retuned.png
-metrics_energy_retuned.json
+control_results_full_v9_fixed.png
+control_results_fz32.png
+control_results_fz36.png
+control_results_v8_original_plant.png
+control_results_v9_controller_only.png
+control_results_v9_model_only.png
+k24041876.mp4
+k24041876_original.py
+metrics_*.json
+run_ablation.py
