@@ -1,0 +1,11 @@
+metric,preferred_direction,baseline_value,risk_aware_value,absolute_change,relative_change,result,interpretation
+contact_loss_count,lower,0,4,4,,worse,Contact should stay established once the tool reaches the wall.
+wall_penetration_mean,lower,7.889696280719931e-09,1.6153224609699614e-08,8.263528328979683e-09,1.0473823116833136,worse,Lower penetration means less wall intrusion during contact.
+wall_penetration_max,lower,9.20697544664062e-05,0.0001010864941017875,9.016739635381299e-06,0.09793378604774348,worse,Lower peak penetration reduces hard-contact risk.
+torque_saturation_rate,lower,0.9998928571428571,0.9998928571428571,0.0,0.0,unchanged,Lower saturation leaves more actuator authority.
+tracking_error_mean,lower,0.37371599429712504,0.34178371175627287,-0.031932282540852175,-0.08544531951571821,improved,Lower residual means better action-outcome agreement.
+contact_oscillation_index,lower,0.013390031252143553,0.056865753761184655,0.0434757225090411,3.2468723702255184,worse,Lower gap-rate oscillation indicates steadier contact.
+residual_growth_event_count,lower,58,65,7,0.1206896551724138,worse,Fewer increasing residual runs indicate more reliable execution.
+trace_length_m,higher,0.7715743207781987,0.8905132014215767,0.1189388806433781,0.1541509060636156,improved,Longer wall trace means more of the contact task was completed.
+final_error_m,lower,0.4434138851596755,0.36491137580873384,-0.07850250935094166,-0.17704116171885895,improved,Lower final error means the endpoint is closer to plan.
+energy_risk,lower,0.0,0.8776246431984029,0.8776246431984029,,worse,Lower elastic-energy risk leaves less stored spring energy.

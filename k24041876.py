@@ -2,16 +2,21 @@ import numpy as np
 import math
 import os
 import json
+import csv
+from pathlib import Path
 from simulator_setup import setup_simulator
 from plotting import plot_results
 
-CONTROLLER_VARIANT = os.environ.get("RDC_CONTROLLER_VARIANT", "v9").strip().lower()
-VALID_CONTROLLER_VARIANTS = {"v8", "v9", "energy"}
+CONTROLLER_VARIANT = os.environ.get("RDC_CONTROLLER_VARIANT", "v9").strip().lower().replace("-", "_")
+RISK_AWARE_VARIANTS = {"energy", "risk", "risk_aware", "risk_damping", "risk_aware_damping"}
+VALID_CONTROLLER_VARIANTS = {"v8", "v9"} | RISK_AWARE_VARIANTS
 if CONTROLLER_VARIANT not in VALID_CONTROLLER_VARIANTS:
     raise ValueError(f"Unknown RDC_CONTROLLER_VARIANT: {CONTROLLER_VARIANT}")
 RUN_LABEL = os.environ.get("RDC_RUN_LABEL", CONTROLLER_VARIANT)
 BATCH_MODE = os.environ.get("RDC_BATCH", "0") == "1"
 METRICS_FILE = os.environ.get("RDC_METRICS_FILE", f"control_metrics_{RUN_LABEL}.json")
+RESIDUAL_FILE = os.environ.get("RDC_RESIDUAL_FILE", "")
+DIAGNOSTICS_FILE = os.environ.get("RDC_DIAGNOSTICS_FILE", "")
 
 # Load simulator setup
 setup_data = setup_simulator()
@@ -49,6 +54,13 @@ jdel1 = j_spring1
 jdel2 = j_spring2
 
 q_err_integral = np.zeros(2)
+CONTROL_DT = 0.001
+CONTACT_LOSS_DEBOUNCE_STEPS = 20
+risk_state = {
+    "prev_contact_gap": None,
+    "contact_osc_ema": 0.0,
+    "saturation_ema": 0.0,
+}
 
 
 def forward_kinematics(q1=None, q2=None, L1=L1, L2=L2):
@@ -182,6 +194,25 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
 
     dist_to_wall = wall_surface_x - ee_current[0]
     in_contact = dist_to_wall <= 0.012
+    prev_contact_gap = risk_state.get("prev_contact_gap")
+    if prev_contact_gap is None:
+        contact_gap_rate = 0.0
+    else:
+        contact_gap_rate = (dist_to_wall - prev_contact_gap) / CONTROL_DT
+    risk_state["prev_contact_gap"] = float(dist_to_wall)
+
+    contact_osc_sample = float(np.clip(abs(contact_gap_rate) / 0.08, 0.0, 1.0)) if in_contact else 0.0
+    if in_contact:
+        risk_state["contact_osc_ema"] = 0.96 * risk_state["contact_osc_ema"] + 0.04 * contact_osc_sample
+    else:
+        risk_state["contact_osc_ema"] *= 0.98
+    contact_oscillation_risk = float(risk_state["contact_osc_ema"])
+    saturation_risk = float(risk_state.get("saturation_ema", 0.0))
+    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+        saturation_component = 0.45 * saturation_risk if in_contact else 0.0
+        damping_risk = max(energy_risk, contact_oscillation_risk, saturation_component)
+    else:
+        damping_risk = 0.0
 
     Kp_joint = np.array([56.0, 96.0])
     Kd_joint = np.array([8.0, 12.0])
@@ -191,6 +222,7 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
     fz_max = 14.0
     task_weight = 0.45
     contact_state = "free"
+    speed_scale = 1.0
 
     if not in_contact:
         # Free-space Cartesian PD: strong enough in z, moderate in x.
@@ -214,16 +246,17 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
                 and v_des[1] < -0.015
             )
             stagnation_boost = 1.0 if stagnating else 0.0
-            if CONTROLLER_VARIANT == "energy":
-                contact_state = "energy_guard" if energy_risk > 0.35 else "light_contact"
-                v_des_eff[1] *= 1.0 - 0.55 * energy_risk
-                kx = 8.0 - 3.0 * energy_risk
-                dx = 3.0 + 5.0 * energy_risk
-                kz = 220.0 - 70.0 * energy_risk + 25.0 * stagnation_boost * (1.0 - energy_risk)
-                dz = 24.0 + 12.0 * energy_risk
-                fz_min = -36.0 - 4.0 * stagnation_boost * (1.0 - energy_risk) + 12.0 * energy_risk
-                fz_max = 14.0 - 3.0 * energy_risk
-                task_weight = 0.45 - 0.18 * energy_risk
+            if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+                contact_state = "risk_damped" if damping_risk > 0.35 else "light_contact"
+                speed_scale = float(np.clip(1.0 - 0.35 * damping_risk, 0.65, 1.0))
+                v_des_eff[1] *= speed_scale
+                kx = 8.0 - 3.0 * damping_risk
+                dx = 3.0 + 5.0 * damping_risk
+                kz = 220.0 - 70.0 * damping_risk + 25.0 * stagnation_boost * (1.0 - damping_risk)
+                dz = 24.0 + 12.0 * damping_risk
+                fz_min = -36.0 - 4.0 * stagnation_boost * (1.0 - damping_risk) + 12.0 * damping_risk
+                fz_max = 14.0 - 3.0 * damping_risk
+                task_weight = 0.45 - 0.18 * damping_risk
             else:
                 contact_state = "v9_fixed"
                 kx, dx, kz, dz = 8.0, 3.0, 220.0, 24.0
@@ -231,7 +264,7 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
             x_ref = wall_surface_x - 0.014
             Fx = kx * (x_ref - ee_current[0]) + dx * (0.0 - ee_vel[0])
             Fz = kz * (p_des[1] - ee_current[1]) + dz * (v_des_eff[1] - ee_vel[1])
-            Fx = float(np.clip(Fx, -1.4 + 0.45 * energy_risk, 0.8))
+            Fx = float(np.clip(Fx, -1.4 + 0.45 * damping_risk, 0.8))
             Fz = float(np.clip(Fz, fz_min, fz_max))
 
     tau_task = J.T @ np.array([Fx, Fz], dtype=float)
@@ -255,25 +288,31 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
 
     # Extra motor-side damping for flexible-joint oscillation suppression.
     Kd_motor = np.array([7.0, 3.2])
-    if CONTROLLER_VARIANT == "energy":
-        Kd_motor += np.array([2.0, 4.0]) * energy_risk
+    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+        Kd_motor += np.array([2.0, 4.0]) * damping_risk
 
-    tau_cmd = tau_base + g_tau - Kd_motor * thetadot
     if CONTROLLER_VARIANT == "v8":
         tau_limits = np.array([0.50 * TORQUE_LIMIT, 0.50 * TORQUE_LIMIT])
     else:
         tau_limits = np.array([0.75 * TORQUE_LIMIT, 0.50 * TORQUE_LIMIT])
-    if CONTROLLER_VARIANT == "energy" and energy_risk > 0.65:
-        tau_limits[1] *= 0.90
-    tau_cmd = np.clip(tau_cmd, -tau_limits, tau_limits)
+    tau_raw = tau_base + g_tau - Kd_motor * thetadot
+    pre_clip_saturation_level = float(np.max(np.abs(tau_raw) / np.maximum(tau_limits, 1e-9)))
+    tau_cmd = np.clip(tau_raw, -tau_limits, tau_limits)
 
     info = {
         "contact_state": contact_state,
         "elastic_energy": float(elastic_energy),
         "energy_risk": float(energy_risk),
+        "damping_risk": float(damping_risk),
+        "contact_oscillation_risk": float(contact_oscillation_risk),
+        "saturation_risk": float(saturation_risk),
+        "speed_scale": float(speed_scale),
         "fz_min": float(fz_min),
         "task_weight": float(task_weight),
+        "motor_damping_1": float(Kd_motor[0]),
+        "motor_damping_2": float(Kd_motor[1]),
         "tau_limits": tau_limits.copy(),
+        "pre_clip_saturation_level": pre_clip_saturation_level,
     }
 
     return tau_cmd, q_track, qd_track, info
@@ -309,6 +348,13 @@ elastic_energy_log = []
 energy_risk_log = []
 penetration_log = []
 saturation_log = []
+contact_bool_log = []
+dist_to_wall_log = []
+wall_surface_x_log = []
+speed_scale_log = []
+damping_risk_log = []
+contact_oscillation_risk_log = []
+saturation_risk_log = []
 contact_state_log = []
 fz_min_log = []
 
@@ -351,7 +397,8 @@ while t < T_final:
 
     tau_link = np.array([k1 * delta[0], k2 * delta[1]])
     tau_limits = controller_info["tau_limits"]
-    saturation_level = float(np.max(np.abs(tau) / np.maximum(tau_limits, 1e-9)))
+    saturation_level = float(controller_info.get("pre_clip_saturation_level", np.max(np.abs(tau) / np.maximum(tau_limits, 1e-9))))
+    saturation_sample = float(np.clip((saturation_level - 0.80) / 0.40, 0.0, 1.0))
     penetration = float(max(0.0, ee_current[0] - wall_surface_x_nominal))
     qdd_des = np.zeros(2)
     delta_des = np.zeros(2)
@@ -368,8 +415,14 @@ while t < T_final:
     q_wall_pos = j_wall.get_translation(plant_context)
     wall_surface_x_nominal = (wall_x + q_wall_pos) - wall_thickness / 2.0
     dist_to_wall = wall_surface_x_nominal - ee_current[0]
+    contact_now = bool(t >= 4.0 and dist_to_wall <= 0.016)
+    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+        if contact_now:
+            risk_state["saturation_ema"] = 0.97 * risk_state["saturation_ema"] + 0.03 * saturation_sample
+        else:
+            risk_state["saturation_ema"] *= 0.98
 
-    if t >= 4.0 and dist_to_wall <= 0.016:
+    if contact_now:
         contact_log.append(ee_current.copy())
 
     # ----Cancel the comment when you need to plot your data. -----
@@ -395,6 +448,13 @@ while t < T_final:
     energy_risk_log.append(controller_info["energy_risk"])
     penetration_log.append(penetration)
     saturation_log.append(saturation_level)
+    contact_bool_log.append(contact_now)
+    dist_to_wall_log.append(float(dist_to_wall))
+    wall_surface_x_log.append(float(wall_surface_x_nominal))
+    speed_scale_log.append(controller_info["speed_scale"])
+    damping_risk_log.append(controller_info["damping_risk"])
+    contact_oscillation_risk_log.append(controller_info["contact_oscillation_risk"])
+    saturation_risk_log.append(controller_info["saturation_risk"])
     contact_state_log.append(controller_info["contact_state"])
     fz_min_log.append(controller_info["fz_min"])
 
@@ -424,6 +484,16 @@ def compute_metrics():
     tau_array = np.array(tau_log) if tau_log else np.empty((0, 2))
     delta_array = np.array(delta_log) if delta_log else np.empty((0, 2))
     time_array = np.array(time_log)
+    ee_array = np.array(ee_log) if ee_log else np.empty((0, 2))
+    ee_des_array = np.array(ee_des_log) if ee_des_log else np.empty((0, 2))
+    penetration_array = np.array(penetration_log, dtype=float)
+    saturation_array = np.array(saturation_log, dtype=float)
+    energy_risk_array = np.array(energy_risk_log, dtype=float)
+    contact_bool_array = np.array(contact_bool_log, dtype=bool)
+    dist_to_wall_array = np.array(dist_to_wall_log, dtype=float)
+    speed_scale_array = np.array(speed_scale_log, dtype=float)
+    damping_risk_array = np.array(damping_risk_log, dtype=float)
+    contact_oscillation_risk_array = np.array(contact_oscillation_risk_log, dtype=float)
 
     if len(contact_array) > 0:
         contact_z = contact_array[:, 1]
@@ -442,6 +512,60 @@ def compute_metrics():
     else:
         torque_chatter_index = 0.0
 
+    if len(contact_bool_array) > 0 and np.any(contact_bool_array):
+        contact_indices = np.flatnonzero(contact_bool_array)
+        contact_established_step = int(contact_indices[0])
+        contact_established_time_s = float(time_array[contact_established_step]) if len(time_array) else None
+        post_contact = contact_bool_array[contact_established_step:]
+        contact_loss_count_raw = int(np.sum(post_contact[:-1] & ~post_contact[1:])) if len(post_contact) > 1 else 0
+        contact_loss_count = 0
+        in_contact_episode = True
+        noncontact_streak = 0
+        for is_contact in post_contact[1:]:
+            if in_contact_episode:
+                if is_contact:
+                    noncontact_streak = 0
+                else:
+                    noncontact_streak += 1
+                    if noncontact_streak >= CONTACT_LOSS_DEBOUNCE_STEPS:
+                        contact_loss_count += 1
+                        in_contact_episode = False
+                        noncontact_streak = 0
+            elif is_contact:
+                in_contact_episode = True
+        penetration_eval = penetration_array[contact_bool_array] if len(penetration_array) == len(contact_bool_array) else penetration_array
+        dist_eval = dist_to_wall_array[contact_bool_array] if len(dist_to_wall_array) == len(contact_bool_array) else dist_to_wall_array
+    else:
+        contact_established_step = None
+        contact_established_time_s = None
+        contact_loss_count = 0
+        contact_loss_count_raw = 0
+        penetration_eval = penetration_array
+        dist_eval = dist_to_wall_array
+
+    if len(ee_array) and len(ee_des_array):
+        tracking_error_array = np.linalg.norm(ee_array - ee_des_array, axis=1)
+        residual_delta = np.diff(tracking_error_array)
+        growth_streak = 0
+        residual_growth_events = 0
+        for delta_val in residual_delta:
+            if delta_val > 1e-5:
+                growth_streak += 1
+            else:
+                if growth_streak >= 5:
+                    residual_growth_events += 1
+                growth_streak = 0
+        if growth_streak >= 5:
+            residual_growth_events += 1
+    else:
+        tracking_error_array = np.array([], dtype=float)
+        residual_growth_events = 0
+
+    if len(dist_eval) > 1:
+        contact_oscillation_index = float(np.sqrt(np.mean(np.diff(dist_eval) ** 2)) / dt_vis)
+    else:
+        contact_oscillation_index = 0.0
+
     return {
         "run_label": RUN_LABEL,
         "controller_variant": CONTROLLER_VARIANT,
@@ -453,15 +577,36 @@ def compute_metrics():
         "contact_start_z_m": contact_start_z,
         "min_contact_z_m": min_contact_z,
         "contact_duration_s": contact_duration,
-        "max_penetration_m": float(np.max(penetration_log)) if penetration_log else 0.0,
+        "contact_established_time": contact_established_time_s,
+        "contact_established_time_s": contact_established_time_s,
+        "contact_established_step": contact_established_step,
+        "contact_loss_count": contact_loss_count,
+        "contact_loss_count_raw": contact_loss_count_raw,
+        "wall_penetration_mean": float(np.mean(penetration_eval)) if len(penetration_eval) else 0.0,
+        "wall_penetration_mean_m": float(np.mean(penetration_eval)) if len(penetration_eval) else 0.0,
+        "wall_penetration_max": float(np.max(penetration_array)) if len(penetration_array) else 0.0,
+        "wall_penetration_max_m": float(np.max(penetration_array)) if len(penetration_array) else 0.0,
+        "max_penetration_m": float(np.max(penetration_array)) if len(penetration_array) else 0.0,
         "max_elastic_energy_j": float(np.max(elastic_energy_log)) if elastic_energy_log else 0.0,
         "mean_elastic_energy_j": float(np.mean(elastic_energy_log)) if elastic_energy_log else 0.0,
         "peak_abs_delta1_rad": float(np.max(np.abs(delta_array[:, 0]))) if len(delta_array) else 0.0,
         "peak_abs_delta2_rad": float(np.max(np.abs(delta_array[:, 1]))) if len(delta_array) else 0.0,
-        "motor_saturation_ratio": float(np.mean(np.array(saturation_log) >= 0.98)) if saturation_log else 0.0,
-        "max_saturation_level": float(np.max(saturation_log)) if saturation_log else 0.0,
+        "torque_saturation_rate": float(np.mean(saturation_array >= 1.0)) if len(saturation_array) else 0.0,
+        "motor_saturation_ratio": float(np.mean(saturation_array >= 1.0)) if len(saturation_array) else 0.0,
+        "max_saturation_level": float(np.max(saturation_array)) if len(saturation_array) else 0.0,
+        "tracking_error_mean": float(np.mean(tracking_error_array)) if len(tracking_error_array) else 0.0,
+        "tracking_error_mean_m": float(np.mean(tracking_error_array)) if len(tracking_error_array) else 0.0,
+        "tracking_error_max_m": float(np.max(tracking_error_array)) if len(tracking_error_array) else 0.0,
+        "energy_risk": float(np.max(energy_risk_array)) if len(energy_risk_array) else 0.0,
+        "mean_energy_risk": float(np.mean(energy_risk_array)) if len(energy_risk_array) else 0.0,
+        "mean_damping_risk": float(np.mean(damping_risk_array)) if len(damping_risk_array) else 0.0,
+        "max_damping_risk": float(np.max(damping_risk_array)) if len(damping_risk_array) else 0.0,
+        "mean_speed_scale": float(np.mean(speed_scale_array)) if len(speed_scale_array) else 1.0,
+        "contact_oscillation_index": contact_oscillation_index,
+        "max_contact_oscillation_risk": float(np.max(contact_oscillation_risk_array)) if len(contact_oscillation_risk_array) else 0.0,
+        "residual_growth_event_count": residual_growth_events,
         "torque_chatter_index_nm_per_s": torque_chatter_index,
-        "energy_guard_ratio": float(np.mean(np.array(energy_risk_log) > 0.35)) if energy_risk_log else 0.0,
+        "energy_guard_ratio": float(np.mean(energy_risk_array > 0.35)) if len(energy_risk_array) else 0.0,
         "final_x_m": float(ee_final[0]),
         "final_z_m": float(ee_final[1]),
         "final_error_m": float(np.linalg.norm(ee_final - np.array(ee_des_log[-1]))) if ee_des_log else None,
@@ -469,9 +614,127 @@ def compute_metrics():
     }
 
 
+def write_trajectory_residual_csv(path):
+    if not path or not time_log:
+        return
+
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "run_label",
+        "controller_variant",
+        "step",
+        "time_s",
+        "planned_tip_x_m",
+        "planned_tip_z_m",
+        "actual_tip_x_m",
+        "actual_tip_z_m",
+        "residual_x_m",
+        "residual_z_m",
+        "residual_norm_m",
+        "residual_delta_m",
+        "residual_consecutive_growth",
+        "residual_warning",
+    ]
+
+    ee_array = np.array(ee_log, dtype=float)
+    ee_des_array = np.array(ee_des_log, dtype=float)
+    residual = ee_array - ee_des_array
+    residual_norm = np.linalg.norm(residual, axis=1)
+
+    growth_streak = 0
+    with open(output_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for i, t_now in enumerate(time_log):
+            residual_delta = float(residual_norm[i] - residual_norm[i - 1]) if i > 0 else 0.0
+            if residual_delta > 1e-5:
+                growth_streak += 1
+            else:
+                growth_streak = 0
+            writer.writerow(
+                {
+                    "run_label": RUN_LABEL,
+                    "controller_variant": CONTROLLER_VARIANT,
+                    "step": i,
+                    "time_s": float(t_now),
+                    "planned_tip_x_m": float(ee_des_array[i, 0]),
+                    "planned_tip_z_m": float(ee_des_array[i, 1]),
+                    "actual_tip_x_m": float(ee_array[i, 0]),
+                    "actual_tip_z_m": float(ee_array[i, 1]),
+                    "residual_x_m": float(residual[i, 0]),
+                    "residual_z_m": float(residual[i, 1]),
+                    "residual_norm_m": float(residual_norm[i]),
+                    "residual_delta_m": residual_delta,
+                    "residual_consecutive_growth": growth_streak,
+                    "residual_warning": int(growth_streak >= 5),
+                }
+            )
+
+
+def write_contact_diagnostics_csv(path):
+    if not path or not time_log:
+        return
+
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "run_label",
+        "controller_variant",
+        "step",
+        "time_s",
+        "contact",
+        "dist_to_wall_m",
+        "wall_surface_x_m",
+        "wall_penetration_m",
+        "saturation_level",
+        "torque_saturated",
+        "elastic_energy_j",
+        "energy_risk",
+        "damping_risk",
+        "contact_oscillation_risk",
+        "saturation_risk",
+        "speed_scale",
+        "contact_state",
+        "fz_min",
+    ]
+
+    with open(output_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for i, t_now in enumerate(time_log):
+            writer.writerow(
+                {
+                    "run_label": RUN_LABEL,
+                    "controller_variant": CONTROLLER_VARIANT,
+                    "step": i,
+                    "time_s": float(t_now),
+                    "contact": int(contact_bool_log[i]),
+                    "dist_to_wall_m": float(dist_to_wall_log[i]),
+                    "wall_surface_x_m": float(wall_surface_x_log[i]),
+                    "wall_penetration_m": float(penetration_log[i]),
+                    "saturation_level": float(saturation_log[i]),
+                    "torque_saturated": int(saturation_log[i] >= 1.0),
+                    "elastic_energy_j": float(elastic_energy_log[i]),
+                    "energy_risk": float(energy_risk_log[i]),
+                    "damping_risk": float(damping_risk_log[i]),
+                    "contact_oscillation_risk": float(contact_oscillation_risk_log[i]),
+                    "saturation_risk": float(saturation_risk_log[i]),
+                    "speed_scale": float(speed_scale_log[i]),
+                    "contact_state": contact_state_log[i],
+                    "fz_min": float(fz_min_log[i]),
+                }
+            )
+
+
 metrics = compute_metrics()
+Path(METRICS_FILE).parent.mkdir(parents=True, exist_ok=True)
 with open(METRICS_FILE, "w", encoding="utf-8") as f:
     json.dump(metrics, f, indent=2)
+if RESIDUAL_FILE:
+    write_trajectory_residual_csv(RESIDUAL_FILE)
+if DIAGNOSTICS_FILE:
+    write_contact_diagnostics_csv(DIAGNOSTICS_FILE)
 
 print("\n" + "=" * 60)
 print("METRICS")
@@ -482,6 +745,10 @@ print("Minimum contact z  : {}".format("none" if metrics["min_contact_z_m"] is N
 print("Max elastic energy : {:.3f} J".format(metrics["max_elastic_energy_j"]))
 print("Saturation ratio   : {:.1%}".format(metrics["motor_saturation_ratio"]))
 print("Metrics saved to   : {}".format(os.path.abspath(METRICS_FILE)))
+if RESIDUAL_FILE:
+    print("Residual saved to  : {}".format(os.path.abspath(RESIDUAL_FILE)))
+if DIAGNOSTICS_FILE:
+    print("Diagnostics saved  : {}".format(os.path.abspath(DIAGNOSTICS_FILE)))
 
 # ----Cancel the comment when you need to plot your data. -----
 plot_results(
