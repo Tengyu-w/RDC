@@ -39,6 +39,13 @@
   "residual_growth_event_count": 58,
   "torque_chatter_index_nm_per_s": 254475.4968247776,
   "energy_guard_ratio": 0.0,
+  "mean_policy_risk": 0.0,
+  "max_policy_risk": 0.0,
+  "mean_residual_risk": 0.0,
+  "policy_route_counts": {
+    "none": 28000
+  },
+  "policy_intervention_ratio": 0.0,
   "final_x_m": 1.1899202370043485,
   "final_z_m": 0.8471695808261954,
   "final_error_m": 0.4434138851596755,

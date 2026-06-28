@@ -9,7 +9,9 @@ from plotting import plot_results
 
 CONTROLLER_VARIANT = os.environ.get("RDC_CONTROLLER_VARIANT", "v9").strip().lower().replace("-", "_")
 RISK_AWARE_VARIANTS = {"energy", "risk", "risk_aware", "risk_damping", "risk_aware_damping"}
-VALID_CONTROLLER_VARIANTS = {"v8", "v9"} | RISK_AWARE_VARIANTS
+POLICY_CONDITIONED_VARIANTS = {"policy", "policy_conditioned", "policy_supervisor", "policy_conditioned_supervisor"}
+RISK_SCHEDULED_VARIANTS = RISK_AWARE_VARIANTS | POLICY_CONDITIONED_VARIANTS
+VALID_CONTROLLER_VARIANTS = {"v8", "v9"} | RISK_SCHEDULED_VARIANTS
 if CONTROLLER_VARIANT not in VALID_CONTROLLER_VARIANTS:
     raise ValueError(f"Unknown RDC_CONTROLLER_VARIANT: {CONTROLLER_VARIANT}")
 RUN_LABEL = os.environ.get("RDC_RUN_LABEL", CONTROLLER_VARIANT)
@@ -61,6 +63,96 @@ risk_state = {
     "contact_osc_ema": 0.0,
     "saturation_ema": 0.0,
 }
+
+
+def policy_conditioned_supervisor(
+    *,
+    in_contact,
+    residual_norm,
+    energy_risk,
+    contact_oscillation_risk,
+    saturation_risk,
+    dist_to_wall,
+    p_des,
+    ee_current,
+    ee_vel,
+    v_des,
+):
+    """Route high-level action intent into conservative low-level control knobs."""
+    progress_error = max(0.0, float(ee_current[1] - p_des[1]))
+    progress_stalled = in_contact and progress_error > 0.08 and abs(float(ee_vel[1])) < 0.025 and float(v_des[1]) < -0.015
+    residual_risk = float(np.clip((residual_norm - 0.24) / 0.34, 0.0, 1.0))
+    contact_loss_risk = float(np.clip((dist_to_wall - 0.010) / 0.026, 0.0, 1.0)) if in_contact else 0.0
+    policy_risk = float(
+        np.clip(
+            0.35 * residual_risk
+            + 0.22 * energy_risk
+            + 0.18 * contact_oscillation_risk
+            + 0.18 * saturation_risk
+            + 0.07 * contact_loss_risk,
+            0.0,
+            1.0,
+        )
+    )
+
+    route = "continue"
+    if in_contact and residual_risk > 0.88 and (energy_risk > 0.70 or contact_oscillation_risk > 0.78):
+        route = "hold_review"
+    elif in_contact and contact_loss_risk > 0.65:
+        route = "recontact"
+    elif in_contact and (energy_risk > 0.38 or contact_oscillation_risk > 0.48 or saturation_risk > 0.72 or progress_stalled):
+        route = "safe_damping"
+    elif in_contact and (policy_risk > 0.32 or residual_risk > 0.55):
+        route = "slow_down"
+
+    route_settings = {
+        "continue": {
+            "speed_scale": 1.0,
+            "damping_boost": 0.0,
+            "force_relief": 0.0,
+            "task_weight_scale": 1.0,
+            "recontact_bias": 0.0,
+        },
+        "slow_down": {
+            "speed_scale": 0.98,
+            "damping_boost": 0.04,
+            "force_relief": 0.0,
+            "task_weight_scale": 1.0,
+            "recontact_bias": 0.0,
+        },
+        "safe_damping": {
+            "speed_scale": 0.93,
+            "damping_boost": 0.12,
+            "force_relief": 0.0,
+            "task_weight_scale": 0.98,
+            "recontact_bias": 0.0,
+        },
+        "recontact": {
+            "speed_scale": 0.88,
+            "damping_boost": 0.10,
+            "force_relief": -0.04,
+            "task_weight_scale": 1.0,
+            "recontact_bias": 0.08,
+        },
+        "hold_review": {
+            "speed_scale": 0.80,
+            "damping_boost": 0.20,
+            "force_relief": 0.0,
+            "task_weight_scale": 0.94,
+            "recontact_bias": 0.0,
+        },
+    }
+    settings = route_settings[route].copy()
+    settings.update(
+        {
+            "route": route,
+            "policy_risk": policy_risk,
+            "residual_risk": residual_risk,
+            "contact_loss_risk": contact_loss_risk,
+            "progress_stalled": float(progress_stalled),
+        }
+    )
+    return settings
 
 
 def forward_kinematics(q1=None, q2=None, L1=L1, L2=L2):
@@ -208,11 +300,39 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
         risk_state["contact_osc_ema"] *= 0.98
     contact_oscillation_risk = float(risk_state["contact_osc_ema"])
     saturation_risk = float(risk_state.get("saturation_ema", 0.0))
-    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+    residual_norm = float(np.linalg.norm(ee_current - p_des))
+    if CONTROLLER_VARIANT in RISK_SCHEDULED_VARIANTS:
         saturation_component = 0.45 * saturation_risk if in_contact else 0.0
         damping_risk = max(energy_risk, contact_oscillation_risk, saturation_component)
     else:
         damping_risk = 0.0
+    policy_settings = {
+        "route": "none",
+        "policy_risk": 0.0,
+        "residual_risk": 0.0,
+        "contact_loss_risk": 0.0,
+        "progress_stalled": 0.0,
+        "speed_scale": 1.0,
+        "damping_boost": 0.0,
+        "force_relief": 0.0,
+        "task_weight_scale": 1.0,
+        "recontact_bias": 0.0,
+    }
+    if CONTROLLER_VARIANT in POLICY_CONDITIONED_VARIANTS:
+        policy_in_contact = bool(t >= 4.0 and in_contact)
+        policy_settings = policy_conditioned_supervisor(
+            in_contact=policy_in_contact,
+            residual_norm=residual_norm,
+            energy_risk=energy_risk,
+            contact_oscillation_risk=contact_oscillation_risk,
+            saturation_risk=saturation_risk,
+            dist_to_wall=dist_to_wall,
+            p_des=p_des,
+            ee_current=ee_current,
+            ee_vel=ee_vel,
+            v_des=v_des,
+        )
+        damping_risk = max(damping_risk, policy_settings["damping_boost"])
 
     Kp_joint = np.array([56.0, 96.0])
     Kd_joint = np.array([8.0, 12.0])
@@ -246,22 +366,27 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
                 and v_des[1] < -0.015
             )
             stagnation_boost = 1.0 if stagnating else 0.0
-            if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
-                contact_state = "risk_damped" if damping_risk > 0.35 else "light_contact"
-                speed_scale = float(np.clip(1.0 - 0.35 * damping_risk, 0.65, 1.0))
+            if CONTROLLER_VARIANT in RISK_SCHEDULED_VARIANTS:
+                if CONTROLLER_VARIANT in POLICY_CONDITIONED_VARIANTS:
+                    contact_state = "policy_" + policy_settings["route"]
+                    speed_scale = float(np.clip(policy_settings["speed_scale"], 0.35, 1.0))
+                else:
+                    contact_state = "risk_damped" if damping_risk > 0.35 else "light_contact"
+                    speed_scale = float(np.clip(1.0 - 0.35 * damping_risk, 0.65, 1.0))
                 v_des_eff[1] *= speed_scale
+                force_relief = policy_settings["force_relief"] if CONTROLLER_VARIANT in POLICY_CONDITIONED_VARIANTS else 0.0
                 kx = 8.0 - 3.0 * damping_risk
-                dx = 3.0 + 5.0 * damping_risk
+                dx = 3.0 + 5.0 * damping_risk + 2.0 * policy_settings["damping_boost"]
                 kz = 220.0 - 70.0 * damping_risk + 25.0 * stagnation_boost * (1.0 - damping_risk)
-                dz = 24.0 + 12.0 * damping_risk
-                fz_min = -36.0 - 4.0 * stagnation_boost * (1.0 - damping_risk) + 12.0 * damping_risk
+                dz = 24.0 + 12.0 * damping_risk + 8.0 * policy_settings["damping_boost"]
+                fz_min = -36.0 - 4.0 * stagnation_boost * (1.0 - damping_risk) + 12.0 * damping_risk + 18.0 * force_relief
                 fz_max = 14.0 - 3.0 * damping_risk
-                task_weight = 0.45 - 0.18 * damping_risk
+                task_weight = (0.45 - 0.18 * damping_risk) * policy_settings["task_weight_scale"]
             else:
                 contact_state = "v9_fixed"
                 kx, dx, kz, dz = 8.0, 3.0, 220.0, 24.0
 
-            x_ref = wall_surface_x - 0.014
+            x_ref = wall_surface_x - 0.014 + policy_settings["recontact_bias"] * max(dist_to_wall, 0.0)
             Fx = kx * (x_ref - ee_current[0]) + dx * (0.0 - ee_vel[0])
             Fz = kz * (p_des[1] - ee_current[1]) + dz * (v_des_eff[1] - ee_vel[1])
             Fx = float(np.clip(Fx, -1.4 + 0.45 * damping_risk, 0.8))
@@ -288,7 +413,7 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
 
     # Extra motor-side damping for flexible-joint oscillation suppression.
     Kd_motor = np.array([7.0, 3.2])
-    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+    if CONTROLLER_VARIANT in RISK_SCHEDULED_VARIANTS:
         Kd_motor += np.array([2.0, 4.0]) * damping_risk
 
     if CONTROLLER_VARIANT == "v8":
@@ -313,6 +438,11 @@ def controller(t, q, qd, theta, thetadot, p_des, v_des, ee_current, wall_surface
         "motor_damping_2": float(Kd_motor[1]),
         "tau_limits": tau_limits.copy(),
         "pre_clip_saturation_level": pre_clip_saturation_level,
+        "policy_route": policy_settings["route"],
+        "policy_risk": float(policy_settings["policy_risk"]),
+        "residual_risk": float(policy_settings["residual_risk"]),
+        "contact_loss_risk": float(policy_settings["contact_loss_risk"]),
+        "progress_stalled": float(policy_settings["progress_stalled"]),
     }
 
     return tau_cmd, q_track, qd_track, info
@@ -357,6 +487,11 @@ contact_oscillation_risk_log = []
 saturation_risk_log = []
 contact_state_log = []
 fz_min_log = []
+policy_route_log = []
+policy_risk_log = []
+residual_risk_log = []
+contact_loss_risk_log = []
+progress_stalled_log = []
 
 sim.set_target_realtime_rate(0.0 if BATCH_MODE else 1.0)
 dt_vis = 0.001
@@ -416,7 +551,7 @@ while t < T_final:
     wall_surface_x_nominal = (wall_x + q_wall_pos) - wall_thickness / 2.0
     dist_to_wall = wall_surface_x_nominal - ee_current[0]
     contact_now = bool(t >= 4.0 and dist_to_wall <= 0.016)
-    if CONTROLLER_VARIANT in RISK_AWARE_VARIANTS:
+    if CONTROLLER_VARIANT in RISK_SCHEDULED_VARIANTS:
         if contact_now:
             risk_state["saturation_ema"] = 0.97 * risk_state["saturation_ema"] + 0.03 * saturation_sample
         else:
@@ -457,6 +592,11 @@ while t < T_final:
     saturation_risk_log.append(controller_info["saturation_risk"])
     contact_state_log.append(controller_info["contact_state"])
     fz_min_log.append(controller_info["fz_min"])
+    policy_route_log.append(controller_info["policy_route"])
+    policy_risk_log.append(controller_info["policy_risk"])
+    residual_risk_log.append(controller_info["residual_risk"])
+    contact_loss_risk_log.append(controller_info["contact_loss_risk"])
+    progress_stalled_log.append(controller_info["progress_stalled"])
 
 if q_log:
     q_final = q_log[-1]
@@ -494,6 +634,9 @@ def compute_metrics():
     speed_scale_array = np.array(speed_scale_log, dtype=float)
     damping_risk_array = np.array(damping_risk_log, dtype=float)
     contact_oscillation_risk_array = np.array(contact_oscillation_risk_log, dtype=float)
+    policy_risk_array = np.array(policy_risk_log, dtype=float)
+    residual_risk_array = np.array(residual_risk_log, dtype=float)
+    route_counts = {route: int(policy_route_log.count(route)) for route in sorted(set(policy_route_log))}
 
     if len(contact_array) > 0:
         contact_z = contact_array[:, 1]
@@ -607,6 +750,11 @@ def compute_metrics():
         "residual_growth_event_count": residual_growth_events,
         "torque_chatter_index_nm_per_s": torque_chatter_index,
         "energy_guard_ratio": float(np.mean(energy_risk_array > 0.35)) if len(energy_risk_array) else 0.0,
+        "mean_policy_risk": float(np.mean(policy_risk_array)) if len(policy_risk_array) else 0.0,
+        "max_policy_risk": float(np.max(policy_risk_array)) if len(policy_risk_array) else 0.0,
+        "mean_residual_risk": float(np.mean(residual_risk_array)) if len(residual_risk_array) else 0.0,
+        "policy_route_counts": route_counts,
+        "policy_intervention_ratio": float(np.mean([route not in {"none", "continue"} for route in policy_route_log])) if policy_route_log else 0.0,
         "final_x_m": float(ee_final[0]),
         "final_z_m": float(ee_final[1]),
         "final_error_m": float(np.linalg.norm(ee_final - np.array(ee_des_log[-1]))) if ee_des_log else None,
@@ -697,6 +845,11 @@ def write_contact_diagnostics_csv(path):
         "speed_scale",
         "contact_state",
         "fz_min",
+        "policy_route",
+        "policy_risk",
+        "residual_risk",
+        "contact_loss_risk",
+        "progress_stalled",
     ]
 
     with open(output_path, "w", encoding="utf-8", newline="") as f:
@@ -723,6 +876,11 @@ def write_contact_diagnostics_csv(path):
                     "speed_scale": float(speed_scale_log[i]),
                     "contact_state": contact_state_log[i],
                     "fz_min": float(fz_min_log[i]),
+                    "policy_route": policy_route_log[i],
+                    "policy_risk": float(policy_risk_log[i]),
+                    "residual_risk": float(residual_risk_log[i]),
+                    "contact_loss_risk": float(contact_loss_risk_log[i]),
+                    "progress_stalled": int(progress_stalled_log[i] > 0.5),
                 }
             )
 

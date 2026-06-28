@@ -27,6 +27,13 @@ SETTINGS = [
         "plant": "revised",
         "description": "Risk-aware damping and trajectory-speed scheduling under elastic, saturation, and contact-oscillation risk.",
     },
+    {
+        "experiment": "policy-conditioned execution supervisor",
+        "run_label": "policy_conditioned",
+        "controller": "policy_conditioned",
+        "plant": "revised",
+        "description": "High-level policy route decisions mapped to low-level velocity, damping, contact, and review behavior.",
+    },
 ]
 
 
@@ -47,6 +54,11 @@ CONTACT_COLUMNS = [
     "contact_oscillation_index",
     "residual_growth_event_count",
     "mean_damping_risk",
+    "mean_policy_risk",
+    "max_policy_risk",
+    "mean_residual_risk",
+    "policy_intervention_ratio",
+    "policy_route_counts",
     "mean_speed_scale",
     "trace_length_m",
     "final_error_m",
@@ -114,6 +126,8 @@ def run_setting(setting):
 
 
 def value_for_contact_csv(row, key):
+    if row is None:
+        return None
     aliases = {
         "wall_penetration_mean": "wall_penetration_mean_m",
         "wall_penetration_max": "wall_penetration_max_m",
@@ -180,6 +194,7 @@ def classify_change(baseline_value, risk_value, direction):
 def write_summary(results):
     baseline = next(row for row in results if row["run_label"] == "baseline_v9")
     risk = next(row for row in results if row["run_label"] == "risk_aware_damping")
+    policy = next((row for row in results if row["run_label"] == "policy_conditioned"), None)
 
     csv_path = OUTPUT_DIR / "risk_aware_damping_summary.csv"
     columns = [
@@ -187,9 +202,12 @@ def write_summary(results):
         "preferred_direction",
         "baseline_value",
         "risk_aware_value",
+        "policy_conditioned_value",
         "absolute_change",
         "relative_change",
         "result",
+        "policy_vs_baseline_result",
+        "policy_vs_risk_aware_result",
         "interpretation",
     ]
 
@@ -203,15 +221,19 @@ def write_summary(results):
         else:
             absolute_change = risk_value - baseline_value
             relative_change = None if abs(baseline_value) < 1e-12 else absolute_change / abs(baseline_value)
+        policy_value = value_for_contact_csv(policy, metric) if policy is not None else None
         rows.append(
             {
                 "metric": metric,
                 "preferred_direction": direction,
                 "baseline_value": baseline_value,
                 "risk_aware_value": risk_value,
+                "policy_conditioned_value": policy_value,
                 "absolute_change": absolute_change,
                 "relative_change": relative_change,
                 "result": classify_change(baseline_value, risk_value, direction),
+                "policy_vs_baseline_result": classify_change(baseline_value, policy_value, direction),
+                "policy_vs_risk_aware_result": classify_change(risk_value, policy_value, direction),
                 "interpretation": interpretation,
             }
         )
@@ -253,7 +275,7 @@ def write_report(results, summary_rows, contact_csv, residual_csv, diagnostics_c
     lines = [
         "# Execution Reliability in Contact-Rich Robot Control",
         "",
-        "中文题目：接触丰富机器人控制中的执行可靠性",
+        "中文题目：接触丰富机器人控制中的策略条件执行可靠性",
         "",
         "## Takeaway",
         "",
@@ -342,8 +364,8 @@ def write_report(results, summary_rows, contact_csv, residual_csv, diagnostics_c
             "## Email Contribution Sentence",
             "",
             (
-                "我的 RDC 项目让我理解执行可靠性不只是感知或策略问题，也和接触动力学、力矩限制、阻尼、"
-                "轨迹跟踪和控制器饱和有关。"
+                "我的 RDC 项目把高层策略意图连接到低层接触控制，"
+                "用轨迹残差、接触丢失、力矩饱和和弹性能量风险评估机器人执行是否可靠。"
             ),
             "",
         ]

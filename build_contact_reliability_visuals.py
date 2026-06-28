@@ -15,14 +15,16 @@ REPORT_DIR = WORKSPACE / "reports"
 REPORT_PATH = REPORT_DIR / "contact_execution_reliability_report.md"
 
 
-RUN_LABELS = ["baseline_v9", "risk_aware_damping"]
+RUN_LABELS = ["baseline_v9", "risk_aware_damping", "policy_conditioned"]
 RUN_NAMES = {
     "baseline_v9": "Baseline V9",
     "risk_aware_damping": "Risk-aware damping",
+    "policy_conditioned": "Policy-conditioned",
 }
 RUN_COLORS = {
     "baseline_v9": "#1f77b4",
     "risk_aware_damping": "#d62728",
+    "policy_conditioned": "#2ca02c",
 }
 
 
@@ -92,7 +94,7 @@ def plot_metric_summary(metrics):
     ]
 
     fig, axes = plt.subplots(2, 4, figsize=(15, 7.4))
-    fig.suptitle("Contact Reliability Metrics: Baseline vs Risk-aware Damping", fontsize=15, fontweight="bold")
+    fig.suptitle("Contact Reliability Metrics Across Controllers", fontsize=15, fontweight="bold")
     for ax, (title, key, unit, scale, direction) in zip(axes.ravel(), metric_specs):
         vals = [as_float(metrics[label], key) * scale for label in RUN_LABELS]
         colors = [RUN_COLORS[label] for label in RUN_LABELS]
@@ -335,6 +337,7 @@ def write_report():
     summary = summary_rows()
     baseline = metrics["baseline_v9"]
     risk = metrics["risk_aware_damping"]
+    policy = metrics.get("policy_conditioned", {})
 
     image_paths = {
         "pipeline": FIGURE_DIR / "05_reliability_pipeline.png",
@@ -344,6 +347,7 @@ def write_report():
         "timeline": FIGURE_DIR / "04_contact_risk_timeline.png",
         "baseline_plot": OUTPUT_DIR / "baseline_v9_plot.png",
         "risk_plot": OUTPUT_DIR / "risk_aware_damping_plot.png",
+        "policy_plot": OUTPUT_DIR / "policy_conditioned_plot.png",
     }
 
     key_metrics = [
@@ -363,22 +367,24 @@ def write_report():
     lines = [
         "# Execution Reliability in Contact-Rich Robot Control",
         "",
-        "中文题目：接触丰富机器人控制中的执行可靠性",
+        "中文题目：接触丰富机器人控制中的策略条件执行可靠性",
         "",
         "## Takeaway",
         "",
         (
             "This upgrade turns the RDC wall-contact simulation into an execution-reliability study. "
-            "It adds contact metrics, risk-aware damping, action-outcome residuals, per-step diagnostics, "
-            "and visual evidence. The result is deliberately evidence-first: risk-aware damping improved "
-            "trace length and mean tracking error in this rollout, but it did not solve torque saturation "
-            "and it introduced more contact oscillation and elastic-energy risk."
+            "It adds contact metrics, risk-aware damping, policy-conditioned execution routing, "
+            "action-outcome residuals, per-step diagnostics, and visual evidence. The result is deliberately "
+            "evidence-first: the comparison asks which execution risks improve, which remain unresolved, "
+            "and whether a high-level policy route can be audited at the low-level control layer."
         ),
         "",
-        "## Today’s Upgrade",
+        "## Today's Upgrade",
         "",
         "- Added contact reliability metrics: contact establishment time, contact losses, penetration, saturation, tracking error, and energy risk.",
         "- Added a risk-aware damping controller that changes damping and wall-tracing speed using energy, saturation, and contact-oscillation risk.",
+        "- Added a policy-conditioned supervisor that maps high-level routes into speed, damping, contact, and review behavior.",
+        "- Kept the implementation in one low-level control head inside `k24041876.py`; the policy layer schedules the existing controller rather than replacing it.",
         "- Added action-outcome residual logging: planned tip position, actual tip position, residual, and residual growth warnings.",
         "- Added per-step contact diagnostics and visualization figures so the controller behavior can be inspected directly.",
         "",
@@ -390,9 +396,9 @@ def write_report():
         "",
         "### 2. Original Drake Simulation Summary Plots",
         "",
-        "| Baseline V9 | Risk-aware damping |",
-        "|---|---|",
-        f"| ![Baseline simulation summary]({rel(image_paths['baseline_plot'])}) | ![Risk-aware simulation summary]({rel(image_paths['risk_plot'])}) |",
+        "| Baseline V9 | Risk-aware damping | Policy-conditioned |",
+        "|---|---|---|",
+        f"| ![Baseline simulation summary]({rel(image_paths['baseline_plot'])}) | ![Risk-aware simulation summary]({rel(image_paths['risk_plot'])}) | ![Policy-conditioned simulation summary]({rel(image_paths['policy_plot'])}) |",
         "",
         "### 3. Metric Comparison",
         "",
@@ -412,14 +418,17 @@ def write_report():
         "",
         "## Key Numbers",
         "",
-        "| metric | unit | baseline controller | risk-aware damping | result |",
-        "|---|---:|---:|---:|---|",
+        "| metric | unit | baseline controller | risk-aware damping | policy-conditioned | risk result | policy vs risk |",
+        "|---|---:|---:|---:|---:|---|---|",
     ]
 
     for metric, unit in key_metrics:
-        result = summary_map.get(metric, {}).get("result", "")
+        row = summary_map.get(metric, {})
+        result = row.get("result", "")
+        policy_result = row.get("policy_vs_risk_aware_result", "")
         lines.append(
-            f"| {metric} | {unit} | {fmt(baseline.get(metric))} | {fmt(risk.get(metric))} | {result} |"
+            f"| {metric} | {unit} | {fmt(baseline.get(metric))} | {fmt(risk.get(metric))} | "
+            f"{fmt(policy.get(metric))} | {result} | {policy_result} |"
         )
 
     lines.extend(
@@ -428,20 +437,21 @@ def write_report():
             "## Interpretation",
             "",
             (
-                "Confirmed facts from this rollout: both controllers establish contact at about 4.001 s. "
-                "Risk-aware damping increases trace length from "
+                "Confirmed facts from this rollout are reported controller by controller rather than as a blanket "
+                "success claim. Risk-aware damping increases trace length from "
                 f"{fmt(baseline.get('trace_length_m'))} m to {fmt(risk.get('trace_length_m'))} m, "
                 "reduces mean tracking error from "
                 f"{fmt(baseline.get('tracking_error_mean'))} m to {fmt(risk.get('tracking_error_mean'))} m, "
                 "and reduces final error from "
-                f"{fmt(baseline.get('final_error_m'))} m to {fmt(risk.get('final_error_m'))} m."
+                f"{fmt(baseline.get('final_error_m'))} m to {fmt(risk.get('final_error_m'))} m. "
+                "The policy-conditioned run adds an explicit policy-to-control audit trail through route counts, "
+                "policy risk, speed scaling, and residual risk."
             ),
             "",
             (
-                "The same evidence also shows unresolved execution risk: torque saturation remains almost continuous, "
-                "contact oscillation is higher under the risk-aware controller, and energy risk increases. "
-                "So the honest conclusion is not that the new controller is universally better; it is that the upgraded "
-                "metrics make low-level reliability failures visible and measurable."
+                "The honest conclusion is not that any single controller is universally better. The important upgrade "
+                "is that residual growth, contact losses, saturation, energy risk, and route interventions make "
+                "low-level reliability failures visible, measurable, and connectable to a high-level execution policy."
             ),
             "",
             "## Action-Outcome Residual",
@@ -477,8 +487,8 @@ def write_report():
             "## Email Contribution Sentence",
             "",
             (
-                "我的 RDC 项目让我理解执行可靠性不只是感知或策略问题，也和接触动力学、力矩限制、阻尼、"
-                "轨迹跟踪和控制器饱和有关。"
+                "我的 RDC 项目把高层策略意图连接到低层接触控制，"
+                "用轨迹残差、接触丢失、力矩饱和和弹性能量风险评估机器人执行是否可靠。"
             ),
             "",
         ]
