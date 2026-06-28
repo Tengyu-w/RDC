@@ -52,6 +52,52 @@ The strongest claim is not that contact control is solved. The stronger claim
 is that the repository now measures how a policy-intended motion can fail at
 the physical execution layer.
 
+## What The Policy Layer Actually Controls
+
+The wall-tracing task is still the same: the robot approaches the wall and
+slides downward along it. The upgrade is that the controller no longer executes
+the downward trace with one fixed behavior. During contact execution, runtime
+risk evidence selects a route, and that route changes the control parameters
+inside the same controller head.
+
+| Route | Meaning | Speed scale | Damping boost | Control effect |
+| --- | --- | ---: | ---: | --- |
+| `continue` | Keep tracing normally. | 1.00 | 0.00 | No extra scheduling. |
+| `slow_down` | Residual/risk is rising mildly. | 0.98 | 0.04 | Slightly reduce vertical tracing speed. |
+| `safe_damping` | Contact, energy, or saturation risk is high. | 0.93 | 0.12 | Add Cartesian and motor damping. |
+| `recontact` | Contact may be weakening. | 0.88 | 0.10 | Slow down and bias the controller toward recontact. |
+| `hold_review` | Execution is too risky for normal tracing. | 0.80 | 0.20 | Stronger damping and conservative motion. |
+
+These route values are not only labels. They enter the control law directly:
+
+```python
+v_des_eff[1] *= speed_scale
+dx = 3.0 + 5.0 * damping_risk + 2.0 * damping_boost
+dz = 24.0 + 12.0 * damping_risk + 8.0 * damping_boost
+Kd_motor += np.array([2.0, 4.0]) * damping_risk
+```
+
+So the policy-conditioned layer controls:
+
+- the downward wall-tracing speed;
+- Cartesian contact damping in x and z;
+- motor-side damping for flexible-joint oscillation;
+- contact force limits and task-space weight;
+- the route log used to audit execution.
+
+In the current policy-conditioned rollout, the route distribution was:
+
+| Route | Steps |
+| --- | ---: |
+| `continue` | 4658 |
+| `safe_damping` | 22994 |
+| `slow_down` | 10 |
+| `hold_review` | 338 |
+
+The mean speed scale was `0.940`, which means the policy layer was actively
+modulating how the wall trace was executed rather than only logging risk after
+the fact.
+
 ## Key Results Snapshot
 
 | Metric | Baseline V9 | Risk-aware damping | Policy-conditioned |
